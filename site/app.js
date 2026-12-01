@@ -55,6 +55,7 @@ function medDailyProgress(m,active){
 let db=null;
 let snapshot={pressures:[],medications:[],intakes:[],intakeEvents:[]};
 let pendingImport=null;
+let importInProgress=false;
 let importPreviewSequence=0;
 // A backup must be downloaded and explicitly acknowledged for each import preview.
 const $=id=>document.getElementById(id);
@@ -825,6 +826,93 @@ function validateIntakeEvent(e){
 
 function canonical(value){if(Array.isArray(value))return'['+value.map(canonical).join(',')+']';if(value!==null&&typeof value==='object'){return'{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical(value[k])).join(',')+'}'}return JSON.stringify(value)}
 async function sha256(value){if(!crypto.subtle)throw Error('SHA-256 требует HTTPS или localhost');const bytes=new TextEncoder().encode(canonical(value));const digest=await crypto.subtle.digest('SHA-256',bytes);return Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');}
+// CP39: strict unknown-field policy for EXTERNAL backup files only.
+// Local IndexedDB records and exports are not modified by this gate.
+function assertKnownBackupFields(envelope){
+  const allowedEnvelope=['format','version','exportedAt','data','sha256'];
+  const allowedRecords={
+    pressures:['id','systolic','diastolic','pulse','dateTime','note','arm','createdAt'],
+    intakes:['id','medId','date','markedAt','takenAtLocal','dailySlot','updatedAt','status','cancelledAt','reason'],
+    intakeEvents:['id','intakeId','medId','action','at','oldTakenAtLocal','newTakenAtLocal']
+  };
+  const assertFields=(record,allowed,label)=>{
+    if(!record||typeof record!=='object'||Array.isArray(record))throw Error('Некорректная запись резервной копии: '+label);
+    for(const key of Object.keys(record))if(!allowed.includes(key))
+      throw Error('Неизвестное поле резервной копии ('+label+'): '+key);
+  };
+  assertFields(envelope,allowedEnvelope,'envelope');
+  if(!envelope.data||typeof envelope.data!=='object'||Array.isArray(envelope.data))
+    throw Error('Некорректные данные резервной копии');
+  for(const [section,allowed] of Object.entries(allowedRecords)){
+    const rows=envelope.data[section];
+    if(section==='intakeEvents'&&(envelope.version===1||envelope.version===2)&&rows===undefined)continue;
+    if(!Array.isArray(rows))throw Error('Отсутствует таблица резервной копии: '+section);
+    for(const row of rows)assertFields(row,allowed,section);
+  }
+}
+
+function checkNoDuplicateKeysHOME31(raw) {
+  const LIMIT = 5 * 1024 * 1024;
+  const MAX_DEPTH = 64;
+  const MAX_VALUES = 200000;
+  const reject = (code, detail = '') => {
+    throw Error(code + (detail ? ':' + String(detail).slice(0,160) : ''));
+  };
+  if (typeof raw !== 'string') reject('INVALID_RAW_TYPE');
+  if (new TextEncoder().encode(raw).byteLength > LIMIT)
+    reject('OVERSIZE_JSON');
+  let i = 0, values = 0;
+  function whitespace() {
+    while (i < raw.length && /[ \n\t\r]/.test(raw[i])) i++;
+  }
+  function str() {
+    if (raw[i] !== '"') reject('INVALID_JSON_STRING');
+    const start = i++;
+    let complete = false;
+    while (i < raw.length) {
+      const c = raw[i++];
+      if (c === '\\') { i++; continue; }
+      if (c === '"') { complete = true; break; }
+    }
+    if (!complete) reject('UNTERMINATED_JSON_STRING');
+    return JSON.parse(raw.slice(start, i));
+  }
+  function val(depth, path) {
+    if (++values > MAX_VALUES) reject('JSON_COMPLEXITY_LIMIT');
+    if (depth > MAX_DEPTH) reject('JSON_DEPTH_LIMIT');
+    whitespace();
+    if (raw[i] === '{') {
+      i++; whitespace(); const seen = new Set();
+      if (raw[i] === '}') { i++; return; }
+      for (;;) {
+        whitespace(); const k = str();
+        if (seen.has(k)) reject('DUPLICATE_JSON_KEY', path+'.'+k);
+        seen.add(k); whitespace();
+        if (raw[i++] !== ':') reject('INVALID_JSON_COLON');
+        val(depth+1, path+'.'+k); whitespace();
+        if (raw[i] === '}') { i++; return; }
+        if (raw[i++] !== ',') reject('INVALID_JSON_COMMA');
+      }
+    }
+    if (raw[i] === '[') {
+      i++; whitespace();
+      if (raw[i] === ']') { i++; return; }
+      let n = 0;
+      for (;;) {
+        val(depth+1, path+'['+(n++)+']'); whitespace();
+        if (raw[i] === ']') { i++; return; }
+        if (raw[i++] !== ',') reject('INVALID_ARRAY_COMMA');
+      }
+    }
+    if (raw[i] === '"') { str(); return; }
+    const start = i;
+    while (i < raw.length && !/[\s,}\]]/.test(raw[i])) i++;
+    if (i === start) reject('INVALID_JSON_VALUE');
+  }
+  whitespace(); val(0, '$'); whitespace();
+  if (i !== raw.length) reject('TRAILING_JSON_CONTENT');
+}
+
 function normalizedBackupData(version,data){
   if(!data||typeof data!=='object')throw Error('Отсутствует резервная копия');
   if(version<3)return {pressures:data.pressures,medications:data.medications,intakes:data.intakes,intakeEvents:[]};
@@ -957,15 +1045,29 @@ function prepareMerge(data){
   }
   return {fresh,duplicate,conflicts};
 }
-function atomicMerge(data){return new Promise((resolve,reject)=>{
-  const tx=db.transaction(STORE_NAMES,'readwrite');let n=0,reason='Конфликт резервной копии';
-  tx.oncomplete=()=>resolve(n);tx.onabort=()=>reject(new Error(reason));
-  const fail=msg=>{reason=msg;try{tx.abort();}catch{}};
-  const req=tx.objectStore('intakes').getAll();
-  req.onsuccess=()=>{
-    const existingTimes=new Map(req.result.filter(i=>intakeStatus(i)==='active'&&i.takenAtLocal)
+function atomicMerge(data,baselineCanonical){return new Promise((resolve,reject)=>{
+  const error=(message,code)=>Object.assign(new Error(message),{code});
+  if(typeof baselineCanonical!=='string'){
+    reject(error('Отсутствует проверенное состояние защитной копии','IMPORT_TX_NOT_STARTED'));return;
+  }
+  let tx;
+  try{tx=db.transaction(STORE_NAMES,'readwrite');}
+  catch(e){reject(error('Не удалось начать транзакцию: '+toError(e),'IMPORT_TX_NOT_STARTED'));return;}
+  let n=0,reason='Транзакция импорта отменена',code='IMPORT_TX_ABORTED',stopping=false;
+  tx.oncomplete=()=>resolve(n);
+  tx.onabort=()=>reject(error(reason,code));
+  const fail=(msg,why='IMPORT_TX_ABORTED')=>{
+    if(stopping)return;
+    stopping=true;reason=msg;code=why;tx.abort();
+  };
+  const existing={};let remaining=STORE_NAMES.length;
+  const mergeCheckedSnapshot=()=>{
+    if(canonical(existing)!==baselineCanonical){
+      fail('База изменилась после защитной копии. Скачайте новую копию перед импортом.','IMPORT_CHECKPOINT_STALE');return;
+    }
+    const existingTimes=new Map(existing.intakes.filter(i=>intakeStatus(i)==='active'&&i.takenAtLocal)
       .map(i=>[i.medId+'|'+i.takenAtLocal,i.id]));
-    const existingSlots=new Map(req.result.filter(i=>intakeStatus(i)==='active'&&i.dailySlot!==undefined)
+    const existingSlots=new Map(existing.intakes.filter(i=>intakeStatus(i)==='active'&&i.dailySlot!==undefined)
       .map(i=>[i.medId+'|'+i.date+'|'+i.dailySlot,i.id]));
     for(const i of data.intakes){
       if(intakeStatus(i)==='active'&&i.dailySlot!==undefined){
@@ -982,13 +1084,23 @@ function atomicMerge(data){return new Promise((resolve,reject)=>{
       for(const item of data[name]){
         const found=store.get(item.id);
         found.onsuccess=()=>{
+          if(stopping)return;
           if(found.result){if(canonical(found.result)!==canonical(item))fail('Конфликт изменённой записи');}
           else{const added=store.add(item);added.onsuccess=()=>{n++};}
         };
       }
     }
   };
-  req.onerror=()=>fail('Ошибка проверки текущей базы');
+  // All reads and writes share the same transaction. Do not await Web Crypto here.
+  for(const name of STORE_NAMES){
+    const req=tx.objectStore(name).getAll();
+    req.onsuccess=()=>{
+      if(stopping)return;
+      existing[name]=req.result.sort((a,b)=>a.id.localeCompare(b.id));
+      if(--remaining===0)mergeCheckedSnapshot();
+    };
+    req.onerror=()=>fail('Ошибка проверки текущей базы');
+  }
 });}
 
 function downloadFile(filename,blob){const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download=filename;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),30000)}
@@ -1007,7 +1119,7 @@ async function onMedSubmit(e){
     showMessage('Препарат сохранён и повторно прочитан из локальной базы.');
   }catch(err){showMessage(toError(err),'error');}
 }
-async function exportBackup(){try{const backup=await createBackup();downloadFile(`PAE04-PERSONAL-BACKUP-${today()}.json`,new Blob([JSON.stringify(backup,null,2)],{type:'application/json'}));showMessage('Копия сформирована и передана браузеру на скачивание. Проверьте наличие файла в «Загрузках».')}catch(e){showMessage(toError(e),'error')}}
+async function exportBackup(){try{if(!confirm('Файл JSON содержит медицинские данные и не зашифрован. SHA-256 не скрывает содержимое. Сохраняйте файл в защищённом локальном месте, не в синхронизируемой облачной папке. Продолжить скачивание?'))return;const backup=await createBackup();downloadFile(`PAE04-PERSONAL-BACKUP-${today()}.json`,new Blob([JSON.stringify(backup,null,2)],{type:'application/json'}));showMessage('Копия сформирована и передана браузеру на скачивание. Проверьте наличие файла в «Загрузках».')}catch(e){showMessage(toError(e),'error')}}
 let backupVerifySequence=0;
 async function verifyDownloadedBackup(e){
   const sequence=++backupVerifySequence,view=$('verify-result');
@@ -1017,13 +1129,17 @@ async function verifyDownloadedBackup(e){
   safetyWrite('safety-copy-status','Проверяем выбранный JSON…','safety-warn');
   try{
     if(file.size>5*1024*1024)throw Error('Максимальный размер проверяемого JSON — 5 МБ');
-    const parsed=JSON.parse(await file.text());if(sequence!==backupVerifySequence)return;
+    const raw=await file.text();
+    if(sequence!==backupVerifySequence)return;
+    checkNoDuplicateKeysHOME31(raw);
+    const parsed=JSON.parse(raw);
     if(!parsed||parsed.format!==BACKUP_FORMAT||!validBackupVersion(parsed.version)||
       !validInstant(parsed.exportedAt)||!parsed.data||
       typeof parsed.sha256!=='string'||!/^[a-f0-9]{64}$/.test(parsed.sha256))throw Error('Неверный формат копии');
     const {sha256:expected,...body}=parsed;
     if(await sha256(body)!==expected)throw Error('SHA-256 не совпадает: файл изменён или повреждён');
     if(sequence!==backupVerifySequence)return;
+    assertKnownBackupFields(parsed);
     const normalized=normalizedBackupData(parsed.version,parsed.data);
     const total=validateBackupData(normalized,false);
     if(sequence!==backupVerifySequence)return;
@@ -1044,7 +1160,7 @@ function resetImportCheckpoint(){
   $('import-button').disabled=true;
 }
 function syncImportReady(){
-  $('import-button').disabled=!(pendingImport?.checkpoint&&$('checkpoint-ack').checked);
+  $('import-button').disabled=importInProgress||!(pendingImport?.checkpoint&&$('checkpoint-ack').checked);
 }
 async function previewImport(e){
   
@@ -1053,8 +1169,10 @@ async function previewImport(e){
   const view=$('import-preview');view.replaceChildren();const file=e.target.files?.[0];if(!file)return;
   try{
     if(file.size>5*1024*1024)throw Error('Максимальный размер копии — 5 МБ');
-    const parsed=JSON.parse(await file.text());
+    const raw=await file.text();
     if(sequence!==importPreviewSequence)return;
+    checkNoDuplicateKeysHOME31(raw);
+    const parsed=JSON.parse(raw);
     if(parsed.format!==BACKUP_FORMAT||!validBackupVersion(parsed.version)||!validInstant(parsed.exportedAt)||
       !parsed.data||typeof parsed.sha256!=='string'||!/^[a-f0-9]{64}$/.test(parsed.sha256))throw Error('Неверный формат');
     const {sha256:expected,...body}=parsed;
@@ -1062,6 +1180,7 @@ async function previewImport(e){
     if(sequence!==importPreviewSequence)return;
     await reload();
     if(sequence!==importPreviewSequence)return;
+    assertKnownBackupFields(parsed);
     const data=normalizedBackupData(parsed.version,parsed.data);
     validateBackupData(data);const plan=prepareMerge(data);
     view.append(node('div',null,`Проверка SHA-256 PASS · Новых: ${plan.fresh} · Совпадающих: ${plan.duplicate} · Конфликтов: ${plan.conflicts}`));
@@ -1078,6 +1197,11 @@ async function downloadImportCheckpoint(){
   $('checkpoint-ack').disabled=true;
   $('checkpoint-ack').checked=false;syncImportReady();
   try{
+    if(!confirm('Файл JSON содержит медицинские данные и не зашифрован. SHA-256 не скрывает содержимое. Сохраняйте файл в защищённом локальном месте, не в синхронизируемой облачной папке. Продолжить скачивание?')){
+      selected.checkpoint=null;
+      resetImportCheckpoint();$('checkpoint-button').disabled=false;
+      return;
+    }
     const backup=await createBackup();
     const baselineHash=await sha256(backup.data);
     if(pendingImport!==selected)return; // file selection changed during async read
@@ -1092,11 +1216,14 @@ async function downloadImportCheckpoint(){
   }
 }
 async function applyImport(){
+  if(importInProgress)return;
   const selected=pendingImport;
   if(!selected?.checkpoint||!$('checkpoint-ack').checked){
     showMessage('Сначала скачайте защитную копию и подтвердите её сохранение.','error');return;
   }
   const {data,version,checkpoint}=selected;
+  importInProgress=true;
+  let phase='precommit';
   $('import-button').disabled=true;
   try{
     const current=await readBackupSnapshot();
@@ -1107,26 +1234,44 @@ async function applyImport(){
       selected.checkpoint=null;resetImportCheckpoint();$('checkpoint-button').disabled=false;
       showMessage('База изменилась после защитной копии. Скачайте новую копию перед импортом.','error');return;
     }
+    const baselineCanonical=canonical(current);
     await reload();
     if(pendingImport!==selected)return;
     validateBackupData(data);
     const plan=prepareMerge(data);
     if(plan.conflicts)throw Error('Обнаружены конфликты, импорт остановлен');
     if(!confirm(`Импортировать ${plan.fresh} новых записей из формата v${version}?\nБез удаления старых записей. Защитная копия уже сформирована.`))return;
-    if(pendingImport!==selected)return;
-    const count=await atomicMerge(data);
+    if(pendingImport!==selected||selected.checkpoint!==checkpoint||!$('checkpoint-ack').checked)return;
+    const count=await atomicMerge(data,baselineCanonical);
+    phase='committed';
+    // Invalidate the used checkpoint before any post-commit read or UI refresh.
+    selected.checkpoint=null;pendingImport=null;++importPreviewSequence;
+    resetImportCheckpoint();$('import-file').value='';
+    safetyNeedsNewCheck();
     const verifyAfterImport=await readBackupSnapshot();
     for(const store of STORE_NAMES){
       const written=new Map(verifyAfterImport[store].map(x=>[x.id,x]));
       for(const item of data[store])if(canonical(written.get(item.id))!==canonical(item))
-        throw Error('Импорт завершился, но проверка восстановленной записи не пройдена. Не импортируйте повторно до проверки журнала.');
+        throw Error('Проверка восстановленной записи не пройдена.');
     }
-    safetyNeedsNewCheck();
-    pendingImport=null;resetImportCheckpoint();$('import-file').value='';
+    phase='verified';
     $('import-preview').replaceChildren(node('div',null,`Добавлено ${count} записей; старые записи не изменены.`));
     await reload();showMessage('Резервная копия импортирована.');
-  }catch(e){showMessage('Импорт прерван: '+toError(e),'error');}
-  finally{syncImportReady();}
+  }catch(e){
+    if(phase==='verified'){
+      showMessage('Импорт сохранён и проверен, но обновление интерфейса не завершено: '+toError(e),'error');
+    }else if(phase==='committed'){
+      showMessage('Транзакция завершена, но итоговая проверка не подтверждена. Не импортируйте повторно до проверки данных. '+toError(e),'error');
+    }else if(e?.code==='IMPORT_CHECKPOINT_STALE'){
+      selected.checkpoint=null;
+      if(pendingImport===selected){resetImportCheckpoint();$('checkpoint-button').disabled=false;}
+      showMessage(toError(e),'error');
+    }else if(e?.code==='IMPORT_TX_ABORTED'){
+      showMessage('Транзакция импорта отменена; изменения этой операции не сохранены. '+toError(e),'error');
+    }else{
+      showMessage('Запись импорта не началась: '+toError(e),'error');
+    }
+  }finally{importInProgress=false;syncImportReady();}
 }
 
 

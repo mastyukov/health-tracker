@@ -9,7 +9,7 @@ PINNED={
   "CP_MED05_BUILD.json": "73cae13ae3002afd9a139805e7152acfc1ad4762",
   "CP_REAL01_BUILD.json": "b7010ad22f5503f1e63148514f628765e6edd248",
   "CP_UI01_BUILD.json": "b92bd7c5e2720a663cf502ee2abfa9650a7e6dfa",
-  "app.js": "3725145e5c48a23027723cc62de9572c0be7feec",
+  "app.js": "b7423fa3f86115e7e1e2aa94431f36d212be9e43",
   "home.css": "e49331b5da9c1632f1d4b384ac05bc57506f50f9",
   "home.js": "de4c28b60f6e90a54696b6232c9eb6c4147cea31",
   "icons/apple-touch-icon.png": "4cf9879b433979d1508c8ffdbb312e29123ef549",
@@ -21,12 +21,12 @@ PINNED={
   "med_guard.css": "1ebdff67c6ae4088759bc1c9059ee7f2f5fd6b2e",
   "med_guard.mjs": "9435ec752a887f0e6e5b696be6eaefc7d6999704",
   "med_matcher.mjs": "cf08822f5e71c8fb505fbec066e5eec9145215c6",
-  "offline_status.js": "d287ba87f900dd43c9b83ab463d21fa9aca13d7e",
+  "offline_status.js": "bc8a2ea9ba4842fa5cbe099b88d1882dfe9a8414",
   "personal_adapter.js": "277b8bc2435d4bd9f4b30c89db15570ca2f2656f",
   "personal_profile.json": "5b21b52962b8ff2ebc48e5a394ef3cd308d50b4c",
   "robots.txt": "1f53798bb4fe33c86020be7f10c44f29486fd190",
   "styles.css": "33fc30b7c85f7cdbf60f43a206fb1f47a9c72fb4",
-  "sw.js": "b1c1ce828ff7c552088b4e395f3fea7e05e9c7b0"
+  "sw.js": "f0b644b63bacd96a1dcb40ec9df3b3ee73dc43eb"
 }
 assert site.is_dir(),'SITE_MISSING'
 assert not any(f.is_symlink() for f in site.rglob('*')),'SYMLINK_IN_SITE'
@@ -53,7 +53,7 @@ assert "const BACKUP_FORMAT='pae04.healthtracker.synthetic-backup'" in app,'BACK
 assert 'navigator.onLine' not in app and 'Локальная база доступна' in app,'LOCAL_DB_BADGE_REGRESSION'
 assert 'TEST: импорт резервных копий отключён' not in app,'IMPORT_TEST_DISABLE'
 assert 'indexedDB.deleteDatabase' not in app,'UNAPPROVED_DB_DELETE'
-assert 'personal-home-v71-cachefix-20261122' in sw and 'personal-home-v71-cachefix-20261122' in offline,'CACHE_VERSION_MISMATCH'
+assert 'personal-home-v71-home42-cachefix-20261201' in sw and 'personal-home-v71-home42-cachefix-20261201' in offline,'CACHE_VERSION_MISMATCH'
 assert "'./personal_adapter.js'" in sw and "'./personal_profile.json'" in sw,'PERSONAL_ASSETS_NOT_PRECACHED'
 assert 'indexedDB.open' not in sw and 'indexedDB.open' not in offline,'SW_TOUCHES_USER_DATA'
 assert manifest['id']=='./' and manifest['scope']=='./' and manifest['start_url']=='./index.html' and manifest['display']=='standalone','PWA_ID_CHANGED'
