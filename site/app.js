@@ -55,6 +55,7 @@ function medDailyProgress(m,active){
 let db=null;
 let snapshot={pressures:[],medications:[],intakes:[],intakeEvents:[]};
 let pendingImport=null;
+let importInProgress=false;
 let importPreviewSequence=0;
 // A backup must be downloaded and explicitly acknowledged for each import preview.
 const $=id=>document.getElementById(id);
@@ -1044,15 +1045,29 @@ function prepareMerge(data){
   }
   return {fresh,duplicate,conflicts};
 }
-function atomicMerge(data){return new Promise((resolve,reject)=>{
-  const tx=db.transaction(STORE_NAMES,'readwrite');let n=0,reason='Конфликт резервной копии';
-  tx.oncomplete=()=>resolve(n);tx.onabort=()=>reject(new Error(reason));
-  const fail=msg=>{reason=msg;try{tx.abort();}catch{}};
-  const req=tx.objectStore('intakes').getAll();
-  req.onsuccess=()=>{
-    const existingTimes=new Map(req.result.filter(i=>intakeStatus(i)==='active'&&i.takenAtLocal)
+function atomicMerge(data,baselineCanonical){return new Promise((resolve,reject)=>{
+  const error=(message,code)=>Object.assign(new Error(message),{code});
+  if(typeof baselineCanonical!=='string'){
+    reject(error('Отсутствует проверенное состояние защитной копии','IMPORT_TX_NOT_STARTED'));return;
+  }
+  let tx;
+  try{tx=db.transaction(STORE_NAMES,'readwrite');}
+  catch(e){reject(error('Не удалось начать транзакцию: '+toError(e),'IMPORT_TX_NOT_STARTED'));return;}
+  let n=0,reason='Транзакция импорта отменена',code='IMPORT_TX_ABORTED',stopping=false;
+  tx.oncomplete=()=>resolve(n);
+  tx.onabort=()=>reject(error(reason,code));
+  const fail=(msg,why='IMPORT_TX_ABORTED')=>{
+    if(stopping)return;
+    stopping=true;reason=msg;code=why;tx.abort();
+  };
+  const existing={};let remaining=STORE_NAMES.length;
+  const mergeCheckedSnapshot=()=>{
+    if(canonical(existing)!==baselineCanonical){
+      fail('База изменилась после защитной копии. Скачайте новую копию перед импортом.','IMPORT_CHECKPOINT_STALE');return;
+    }
+    const existingTimes=new Map(existing.intakes.filter(i=>intakeStatus(i)==='active'&&i.takenAtLocal)
       .map(i=>[i.medId+'|'+i.takenAtLocal,i.id]));
-    const existingSlots=new Map(req.result.filter(i=>intakeStatus(i)==='active'&&i.dailySlot!==undefined)
+    const existingSlots=new Map(existing.intakes.filter(i=>intakeStatus(i)==='active'&&i.dailySlot!==undefined)
       .map(i=>[i.medId+'|'+i.date+'|'+i.dailySlot,i.id]));
     for(const i of data.intakes){
       if(intakeStatus(i)==='active'&&i.dailySlot!==undefined){
@@ -1069,13 +1084,23 @@ function atomicMerge(data){return new Promise((resolve,reject)=>{
       for(const item of data[name]){
         const found=store.get(item.id);
         found.onsuccess=()=>{
+          if(stopping)return;
           if(found.result){if(canonical(found.result)!==canonical(item))fail('Конфликт изменённой записи');}
           else{const added=store.add(item);added.onsuccess=()=>{n++};}
         };
       }
     }
   };
-  req.onerror=()=>fail('Ошибка проверки текущей базы');
+  // All reads and writes share the same transaction. Do not await Web Crypto here.
+  for(const name of STORE_NAMES){
+    const req=tx.objectStore(name).getAll();
+    req.onsuccess=()=>{
+      if(stopping)return;
+      existing[name]=req.result.sort((a,b)=>a.id.localeCompare(b.id));
+      if(--remaining===0)mergeCheckedSnapshot();
+    };
+    req.onerror=()=>fail('Ошибка проверки текущей базы');
+  }
 });}
 
 function downloadFile(filename,blob){const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download=filename;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),30000)}
@@ -1135,7 +1160,7 @@ function resetImportCheckpoint(){
   $('import-button').disabled=true;
 }
 function syncImportReady(){
-  $('import-button').disabled=!(pendingImport?.checkpoint&&$('checkpoint-ack').checked);
+  $('import-button').disabled=importInProgress||!(pendingImport?.checkpoint&&$('checkpoint-ack').checked);
 }
 async function previewImport(e){
   
@@ -1191,11 +1216,14 @@ async function downloadImportCheckpoint(){
   }
 }
 async function applyImport(){
+  if(importInProgress)return;
   const selected=pendingImport;
   if(!selected?.checkpoint||!$('checkpoint-ack').checked){
     showMessage('Сначала скачайте защитную копию и подтвердите её сохранение.','error');return;
   }
   const {data,version,checkpoint}=selected;
+  importInProgress=true;
+  let phase='precommit';
   $('import-button').disabled=true;
   try{
     const current=await readBackupSnapshot();
@@ -1206,26 +1234,44 @@ async function applyImport(){
       selected.checkpoint=null;resetImportCheckpoint();$('checkpoint-button').disabled=false;
       showMessage('База изменилась после защитной копии. Скачайте новую копию перед импортом.','error');return;
     }
+    const baselineCanonical=canonical(current);
     await reload();
     if(pendingImport!==selected)return;
     validateBackupData(data);
     const plan=prepareMerge(data);
     if(plan.conflicts)throw Error('Обнаружены конфликты, импорт остановлен');
     if(!confirm(`Импортировать ${plan.fresh} новых записей из формата v${version}?\nБез удаления старых записей. Защитная копия уже сформирована.`))return;
-    if(pendingImport!==selected)return;
-    const count=await atomicMerge(data);
+    if(pendingImport!==selected||selected.checkpoint!==checkpoint||!$('checkpoint-ack').checked)return;
+    const count=await atomicMerge(data,baselineCanonical);
+    phase='committed';
+    // Invalidate the used checkpoint before any post-commit read or UI refresh.
+    selected.checkpoint=null;pendingImport=null;++importPreviewSequence;
+    resetImportCheckpoint();$('import-file').value='';
+    safetyNeedsNewCheck();
     const verifyAfterImport=await readBackupSnapshot();
     for(const store of STORE_NAMES){
       const written=new Map(verifyAfterImport[store].map(x=>[x.id,x]));
       for(const item of data[store])if(canonical(written.get(item.id))!==canonical(item))
-        throw Error('Импорт завершился, но проверка восстановленной записи не пройдена. Не импортируйте повторно до проверки журнала.');
+        throw Error('Проверка восстановленной записи не пройдена.');
     }
-    safetyNeedsNewCheck();
-    pendingImport=null;resetImportCheckpoint();$('import-file').value='';
+    phase='verified';
     $('import-preview').replaceChildren(node('div',null,`Добавлено ${count} записей; старые записи не изменены.`));
     await reload();showMessage('Резервная копия импортирована.');
-  }catch(e){showMessage('Импорт прерван: '+toError(e),'error');}
-  finally{syncImportReady();}
+  }catch(e){
+    if(phase==='verified'){
+      showMessage('Импорт сохранён и проверен, но обновление интерфейса не завершено: '+toError(e),'error');
+    }else if(phase==='committed'){
+      showMessage('Транзакция завершена, но итоговая проверка не подтверждена. Не импортируйте повторно до проверки данных. '+toError(e),'error');
+    }else if(e?.code==='IMPORT_CHECKPOINT_STALE'){
+      selected.checkpoint=null;
+      if(pendingImport===selected){resetImportCheckpoint();$('checkpoint-button').disabled=false;}
+      showMessage(toError(e),'error');
+    }else if(e?.code==='IMPORT_TX_ABORTED'){
+      showMessage('Транзакция импорта отменена; изменения этой операции не сохранены. '+toError(e),'error');
+    }else{
+      showMessage('Запись импорта не началась: '+toError(e),'error');
+    }
+  }finally{importInProgress=false;syncImportReady();}
 }
 
 
