@@ -7,6 +7,8 @@
   const FONT_KEY = 'pae04-cp-ui01-font-size-v1';
   const THEME_KEY = 'pae04-iphone-theme-v1';
   const COMPACT_KEY = 'pae04-iphone-compact-v1';
+  const HOME_PRESSURE_KEY = 'pae04-home-pressure-visible-v1';
+  let homePressureVisible=true;
   const SCALES = [0.90, 0.96, 1, 1.14, 1.28];
   const TYPE_NAMES = {regular:'Постоянные',course:'Курсовые',asNeeded:'Ситуативные'};
   let scaleIndex=2;
@@ -58,6 +60,35 @@
     document.documentElement.classList.toggle('compact-view',compact);
     const themeSelect=el('display-theme'),compactCheck=el('compact-view');
     if(themeSelect)themeSelect.value=theme;if(compactCheck)compactCheck.checked=compact;
+  }
+  // UPDATE PACK 01 · UI-01. Display preference only: never touches IndexedDB.
+  function readHomePressurePreference(){
+    try{const value=localStorage.getItem(HOME_PRESSURE_KEY);if(value==='false'||value==='true')homePressureVisible=value==='true';}catch(_){}
+    return homePressureVisible;
+  }
+  function applyHomePressurePreference(){
+    const pressure=el('ui01-pressure'),average=el('ui01-pressure-average'),toggle=el('up01-home-pressure');
+    if(pressure)pressure.hidden=!homePressureVisible;
+    if(average)average.hidden=true; // existing average is rendered in the main pressure card
+    if(toggle)toggle.checked=homePressureVisible;
+  }
+  function setHomePressurePreference(value){
+    homePressureVisible=value===true;
+    try{localStorage.setItem(HOME_PRESSURE_KEY,String(homePressureVisible));}catch(_){}
+    applyHomePressurePreference();
+  }
+  function setupHomePressurePreference(){
+    const section=el('settings-display'),grid=section?.querySelector('.settings-display-grid');
+    if(!section||!grid||el('up01-home-pressure'))return;
+    const group=element('div','up01-home-setting');
+    group.append(element('h3','up01-setting-title','Главный экран'));
+    const label=element('label','up01-toggle-row'),words=element('span','up01-toggle-copy');
+    words.append(element('strong',null,'Показывать давление'),element('small',null,'Карточка и добавление измерений на главном экране'));
+    const toggle=element('input','up01-toggle');toggle.type='checkbox';toggle.id='up01-home-pressure';
+    toggle.setAttribute('role','switch');toggle.setAttribute('aria-label','Показывать давление на главном экране');
+    toggle.addEventListener('change',()=>setHomePressurePreference(toggle.checked));
+    label.append(words,toggle);group.append(label);section.insertBefore(group,grid);
+    readHomePressurePreference();applyHomePressurePreference();
   }
   function adjustFont(delta){
     scaleIndex=Math.max(0,Math.min(SCALES.length-1,scaleIndex+delta));
@@ -154,10 +185,10 @@
   function onHomeIntake(m,button) {
     if(savingIds.has(m.id))return;
     const day=today();
-    if(timesFor(m.id,day).length){navigate('meds');return;}
+    if(snapshot.intakes.some(i=>i.medId===m.id&&i.date===day&&activeIntake(i))){navigate('meds');return;}
     if(m.kind==='course'&&!courseActive(m,day)){navigate('meds');return;}
     const time=clockLocal(new Date());
-    if(!window.confirm('Подтвердить приём «'+m.name+'» сегодня в '+time+'?'))return;
+    // UI-03: mark immediately; cancellation still requires confirmation.
     savingIds.add(m.id);button.disabled=true;
     const record={id:crypto.randomUUID(),medId:m.id,date:day,takenAtLocal:day+'T'+time,
       markedAt:new Date().toISOString(),status:'active'};
@@ -171,6 +202,14 @@
     }).catch(err=>showMessage('Не удалось сохранить отметку: '+toError(err),'error'))
       .finally(()=>{savingIds.delete(m.id);button.disabled=false;drawHome();});
   }
+  // UI-02. Count distinct configured slots, not the number of records.
+  function homeMedStatus(m,records){
+    const active=records.filter(i=>i.medId===m.id&&activeIntake(i));
+    const goal=m.kind==='asNeeded'?null:medDailyTarget(m);
+    if(goal===null)return {state:active.length?'recorded':'empty',text:active.length?'✓':'',label:active.length?'Факт приёма отмечен':'Нет отмеченных приёмов'};
+    const count=medDailySlots(m,active).filter(Boolean).length;
+    return {state:count===0?'empty':count===goal?'complete':'partial',text:count===goal?'✓':count+'/'+goal,label:count+' из '+goal+' приёмов отмечено'};
+  }
   function medRow(m,day){
     const row=element('div','ui01-med-row');
     const current=snapshot.intakes.filter(i=>i.medId===m.id&&i.date===day&&activeIntake(i));
@@ -178,17 +217,15 @@
     const desc=element('div','ui01-med-description');
     const medName=element('strong','ui01-med-name',m.name);
     desc.append(medName);
-    if(goal!==null){
-      const doneCount=medDailySlots(m,current).filter(Boolean).length;
-      if(doneCount)medName.append(element('span','ui01-v7-done-badge',
-        ' ✓ '+doneCount+'/'+goal));
-    }
-    if(m.dose)desc.append(element('span','ui01-personal-dose',m.dose));
+    const status=homeMedStatus(m,current);
+    const structured=validatedMedExtension(m);
+    const dose=structured&&structured.strength!==null?structured.strength+' '+structured.unit:m.dose;
+    desc.append(element('span','ui01-personal-dose',doseSnapshotLabel(doseSnapshot(m))));
     if(m.kind==='asNeeded')desc.append(element('span','ui01-muted','По необходимости'));
     if(goal===null){
       const times=current.map(i=>i.takenAtLocal?.slice(11,16)).filter(Boolean).sort();
       if(times.length)desc.append(element('span','ui01-today-time','Сегодня: '+times.join(', ')));
-      const btn=element('button','ui01-check'+(current.length?' is-taken':''),current.length?'✓':'');
+      const btn=element('button','ui01-check up01-med-status up01-state-'+status.state,status.text);
       btn.type='button';btn.setAttribute('aria-label',current.length?'Открыть журнал приёмов '+m.name:'Записать фактический приём '+m.name);
       btn.addEventListener('click',()=>current.length?navigate('meds'):onHomeIntake(m,btn));row.append(btn,desc);return row;
     }
@@ -218,7 +255,10 @@
     const actualTimes=slots.filter(Boolean).map(i=>takenTime(i)).filter(Boolean);
     if(actualTimes.length)desc.append(element('span','ui01-v7-actual-time',
       'Фактическое время: '+actualTimes.join(', ')));
-    row.append(desc,checks);
+    row.classList.add('up01-scheduled');
+    const mark=element('span','up01-med-status up01-state-'+status.state,status.text);
+    mark.setAttribute('role','status');mark.setAttribute('aria-label',status.label);
+    row.append(mark,desc,checks);
     return row;
   }
   // No planned clock hours are stored: first pending is a deterministic slot order,
@@ -227,7 +267,7 @@
     const groups={},kinds=['regular','course','asNeeded'];
     let total=0,checked=0,unconfigured=0,first=null;
     for(const kind of kinds){
-      const meds=snapshot.medications.filter(m=>m.kind===kind&&
+      const meds=snapshot.medications.filter(m=>!medArchived(m)&&m.kind===kind&&
         (kind!=='course'||courseActive(m,day)))
         .sort((a,b)=>a.name.localeCompare(b.name,'ru'));
       groups[kind]=meds.map(med=>{
@@ -249,67 +289,33 @@
     }
     return {groups,total,checked,unconfigured,first};
   }
+  // UI-04. Compact grouped list. Existing v7Plan is the single progress calculation.
   function drawMeds(day,yday){
     const host=el('ui01-meds');if(!host)return;host.replaceChildren();
     const plan=v7Plan(day);
-    const next=element('section','ui01-card ui01-v7-next');
-    next.setAttribute('aria-label','Следующий неотмеченный слот');
-    const remaining=Math.max(0,plan.total-plan.checked);
-    const heading=plan.total?
-      'Неотмеченные приёмы · осталось '+remaining+' из '+plan.total:
-      'Неотмеченные приёмы';
-    next.append(element('h2','ui01-card-title',heading));
-    if(plan.first){
-      next.append(element('strong','ui01-v7-next-name',plan.first.med.name));
-      next.append(element('p','ui01-v7-next-meta',
-        'Первый в списке · '+medSlotLabel(plan.first.goal,plan.first.slot)+' · плановое время не задано'));
-    }else if(plan.total>0&&plan.unconfigured===0){
-      next.append(element('p','ui01-v7-complete-message','✓ Все настроенные слоты отмечены'));
-    }else if(plan.total===0){
-      next.append(element('p','ui01-v7-next-meta','Настроенных слотов нет. Время приёма не задано.'));
-    }else{
-      next.append(element('p','ui01-v7-next-meta',
-        'Настроенные слоты отмечены; есть препараты без расписания.'));
+    const heading=element('div','up01-meds-heading');
+    heading.append(element('h2','ui01-section-title','Лекарства сегодня'));
+    const count=Object.values(plan.groups).reduce((n,rows)=>n+rows.length,0);
+    heading.append(element('span','up01-meds-count',String(count)));
+    host.append(heading);
+    if(plan.total){
+      const summary=element('p','up01-progress-summary','Отмечено '+plan.checked+' из '+plan.total+' настроенных приёмов');
+      summary.setAttribute('role','status');host.append(summary);
     }
-    next.append(element('p','ui01-v7-disclaimer',
-      'Порядок — по списку препаратов, а не по времени приёма. Это не рекомендация и не напоминание.'));
-    host.append(next,element('h2','ui01-section-title','Лекарства сегодня'));
-    let visible=0;
     for(const kind of ['regular','course','asNeeded']){
-      const rows=plan.groups[kind];if(!rows.length)continue;visible++;
-      const card=element('section','ui01-card ui01-med-group');
-      const heading=element('h3','ui01-group-title',TYPE_NAMES[kind]);
+      const rows=plan.groups[kind];if(!rows.length)continue;
+      const card=element('section','ui01-card ui01-med-group up01-group');
+      const groupTitle=element('h3','ui01-group-title',TYPE_NAMES[kind]);
       const glyph={regular:'∞',course:'▦',asNeeded:'ϟ'}[kind];
-      heading.prepend(element('span','ui01-kind-icon kind-'+kind,glyph));
-      card.append(heading);
-      const pending=rows.filter(r=>!r.fullyDone),finished=rows.filter(r=>r.fullyDone);
-      for(const row of pending)card.append(medRow(row.med,day));
-      if(finished.length){
-        // Native details keeps audited Undo controls available, but collapsed by default.
-        const details=element('details','ui01-v7-finished');
-        const text=finished.length===rows.length?
-          '✓ Все настроенные приёмы отмечены · Показать / отменить':
-          '✓ Принято: '+finished.length+' · Показать / отменить';
-        details.append(element('summary','ui01-v7-finished-summary',text));
-        for(const row of finished)details.append(medRow(row.med,day));
-        card.append(details);
-      }
-      if(kind==='asNeeded'){
-        card.append(element('p','ui01-v7-disclaimer',
-          'Ситуативные препараты не считаются пропущенными.'));
-      }
+      groupTitle.prepend(element('span','ui01-kind-icon kind-'+kind,glyph));card.append(groupTitle);
+      // Completed cards stay visible, as in the approved design. Slots remain editable.
+      for(const row of rows)card.append(medRow(row.med,day));
+      if(kind==='asNeeded')card.append(element('p','ui01-v7-disclaimer','Ситуативные препараты не считаются пропущенными.'));
       host.append(card);
     }
-    if(!visible)host.append(element('p','ui01-empty',
-      'На сегодня нет постоянных и активных курсовых препаратов. Ситуативные отдельно.'));
-    if(plan.total){
-      host.append(element('p','ui01-note',
-        'Отмечено по настроенным слотам: '+plan.checked+' из '+plan.total+
-        (plan.unconfigured?' · Без расписания: '+plan.unconfigured:'')+'.'));
-    }else if(plan.unconfigured){
-      host.append(element('p','ui01-note',
-        'У '+plan.unconfigured+' препаратов число приёмов не задано: отсутствие отметки не считается пропуском.'));
-    }
+    if(!count)host.append(element('p','ui01-empty','На сегодня нет препаратов для учёта.'));
+    if(plan.total||plan.unconfigured)host.append(element('p','ui01-note',
+      'Отметки — факты приёма, а не назначения или напоминания.'+(plan.unconfigured?' Без настроенной кратности: '+plan.unconfigured+'.':'')));
   }
   function drawHome(){
     if(!el('ui01-pressure'))return;
@@ -317,6 +323,7 @@
     dayLast=day;
     el('ui01-date').textContent=humanDate(day);
     drawPressure(day);
+    applyHomePressurePreference();
     drawMeds(day);
   }
   const originalOverview=renderOverview;
@@ -392,6 +399,7 @@
   document.addEventListener('DOMContentLoaded',()=>{
     readFont();
     applyDisplaySettings();
+    setupHomePressurePreference();
     setupPressurePeriods();
     setupMedicationSections();
     el('display-theme').addEventListener('change',e=>{try{localStorage.setItem(THEME_KEY,e.target.value)}catch(_){}applyDisplaySettings();});

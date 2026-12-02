@@ -9,9 +9,9 @@ PINNED={
   "CP_MED05_BUILD.json": "73cae13ae3002afd9a139805e7152acfc1ad4762",
   "CP_REAL01_BUILD.json": "b7010ad22f5503f1e63148514f628765e6edd248",
   "CP_UI01_BUILD.json": "b92bd7c5e2720a663cf502ee2abfa9650a7e6dfa",
-  "app.js": "b7423fa3f86115e7e1e2aa94431f36d212be9e43",
-  "home.css": "e49331b5da9c1632f1d4b384ac05bc57506f50f9",
-  "home.js": "de4c28b60f6e90a54696b6232c9eb6c4147cea31",
+  "app.js": "dcaeb441c5efcf1b6ba070b032e8b6ac607fd9f5",
+  "home.css": "1348bc1df4f148e1d1328538f8f9179f5334c454",
+  "home.js": "39d585582ffc918593004e33394decb4887cb6ee",
   "icons/apple-touch-icon.png": "4cf9879b433979d1508c8ffdbb312e29123ef549",
   "icons/icon-192.png": "c07d28a59f0d773c2e18af62b261b50389f60a94",
   "icons/icon-512.png": "09673205f1b64d689d8899c1096031ba351f34cc",
@@ -21,12 +21,12 @@ PINNED={
   "med_guard.css": "1ebdff67c6ae4088759bc1c9059ee7f2f5fd6b2e",
   "med_guard.mjs": "9435ec752a887f0e6e5b696be6eaefc7d6999704",
   "med_matcher.mjs": "cf08822f5e71c8fb505fbec066e5eec9145215c6",
-  "offline_status.js": "bc8a2ea9ba4842fa5cbe099b88d1882dfe9a8414",
+  "offline_status.js": "5ce4a7243c154d31f48e340e6c9a1cc77ecbd1ec",
   "personal_adapter.js": "277b8bc2435d4bd9f4b30c89db15570ca2f2656f",
   "personal_profile.json": "5b21b52962b8ff2ebc48e5a394ef3cd308d50b4c",
   "robots.txt": "1f53798bb4fe33c86020be7f10c44f29486fd190",
   "styles.css": "33fc30b7c85f7cdbf60f43a206fb1f47a9c72fb4",
-  "sw.js": "f0b644b63bacd96a1dcb40ec9df3b3ee73dc43eb"
+  "sw.js": "f890203541c5ad07b61c805b14e3bf7967b986d9"
 }
 assert site.is_dir(),'SITE_MISSING'
 assert not any(f.is_symlink() for f in site.rglob('*')),'SYMLINK_IN_SITE'
@@ -47,13 +47,13 @@ assert 'src="./offline_status.js"' in html,'OFFLINE_MODULE_MISSING'
 assert 'id="export-button"' in html and 'id="import-button"' in html,'BACKUP_CONTROLS_MISSING'
 assert "default-src 'self'" in html and 'unsafe-inline' not in html,'CSP_CHANGED'
 assert "const DB_NAME='PAE04_HT_STABLE_CANDIDATE_INTEGRATION_SYNTHETIC_SCHEMA1'" in app,'PERSONAL_DB_NAME_CHANGED'
-assert 'const DB_VERSION=1' in app and 'const BACKUP_VERSION=3' in app,'STORAGE_VERSION_CHANGED'
+assert 'const DB_VERSION=2' in app and 'const BACKUP_VERSION=4' in app,'STORAGE_VERSION_CHANGED'
 assert "const STORE_NAMES=['pressures','medications','intakes','intakeEvents']" in app,'STORE_LIST_CHANGED'
 assert "const BACKUP_FORMAT='pae04.healthtracker.synthetic-backup'" in app,'BACKUP_FORMAT_CHANGED'
 assert 'navigator.onLine' not in app and 'Локальная база доступна' in app,'LOCAL_DB_BADGE_REGRESSION'
 assert 'TEST: импорт резервных копий отключён' not in app,'IMPORT_TEST_DISABLE'
 assert 'indexedDB.deleteDatabase' not in app,'UNAPPROVED_DB_DELETE'
-assert 'personal-home-v71-home42-cachefix-20261201' in sw and 'personal-home-v71-home42-cachefix-20261201' in offline,'CACHE_VERSION_MISMATCH'
+assert 'personal-home-v71-up01-lifecycle-source-20261202' in sw and 'personal-home-v71-up01-lifecycle-source-20261202' in offline,'CACHE_VERSION_MISMATCH'
 assert "'./personal_adapter.js'" in sw and "'./personal_profile.json'" in sw,'PERSONAL_ASSETS_NOT_PRECACHED'
 assert 'indexedDB.open' not in sw and 'indexedDB.open' not in offline,'SW_TOUCHES_USER_DATA'
 assert manifest['id']=='./' and manifest['scope']=='./' and manifest['start_url']=='./index.html' and manifest['display']=='standalone','PWA_ID_CHANGED'

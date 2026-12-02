@@ -2,10 +2,10 @@
 // PAE-04 PWA v05 SAFE UX. Synthetic records only; no external endpoints, no schema changes.
 // Build-independent name. TEST-only; future synthetic v05+ must keep this ID unchanged.
 const DB_NAME='PAE04_HT_STABLE_CANDIDATE_INTEGRATION_SYNTHETIC_SCHEMA1';
-const DB_VERSION=1;
+const DB_VERSION=2; // UP01: same four stores; prevent legacy writers
 const STORE_NAMES=['pressures','medications','intakes','intakeEvents'];
 const BACKUP_FORMAT='pae04.healthtracker.synthetic-backup';
-const BACKUP_VERSION=3; // v1/v2 imports normalized; new exports always v3
+const BACKUP_VERSION=4; // UP01: old v1-v3 remain readable
 const KINDS={regular:'Постоянный',course:'Курсовой',asNeeded:'Ситуативный'};
 const PAE04_V021_TEST_ONLY=true;
 const MED_UNITS=['мг','мкг','мл','г','ЕД'];
@@ -22,6 +22,59 @@ function validatedMedExtension(m){
   if(form!==''&&!MED_FORMS.includes(form))throw Error('Некорректная форма препарата');
   return {strength,unit,form};
 }
+// UP01 MED-02/03: dose means the card configuration, not the amount swallowed.
+function doseSnapshot(m){return {dose:m.dose,product:validatedMedExtension(m)};}
+function validateDoseSnapshot(d){
+  if(!d||typeof d!=='object'||Array.isArray(d)||Object.keys(d).sort().join(',')!=='dose,product'||typeof d.dose!=='string'||d.dose.length>60)throw Error('Некорректная история дозировки');
+  if(d.product!==null){const e=validatedMedExtension({pae04v021:d.product});if(canonical(e)!==canonical(d.product))throw Error('Некорректная структура дозировки');}
+  return d;
+}
+function medArchived(m){return !!m?.pae04Lifecycle?.archivedAt;}
+function validateMedLifecycle(m){
+  if(m.pae04Lifecycle===undefined)return;
+  const l=m.pae04Lifecycle;
+  if(!l||typeof l!=='object'||Array.isArray(l)||Object.keys(l).sort().join(',')!=='archivedAt,events'||!(l.archivedAt===null||validInstant(l.archivedAt))||!Array.isArray(l.events)||l.events.length<1||l.events.length>1024)throw Error('Некорректная история карточки');
+  let archived=null,lastDose=null,lastAt=-Infinity;
+  for(const e of l.events){
+    if(!e||typeof e!=='object'||Array.isArray(e)||!validInstant(e.at)||Date.parse(e.at)<lastAt)throw Error('Некорректная дата изменения карточки');
+    lastAt=Date.parse(e.at);
+    if(e.action==='dose_changed'){
+      if(Object.keys(e).sort().join(',')!=='action,after,at,before'||archived!==null)throw Error('Некорректное изменение дозировки');
+      validateDoseSnapshot(e.before);validateDoseSnapshot(e.after);
+      if(canonical(e.before)===canonical(e.after)||(lastDose!==null&&canonical(lastDose)!==canonical(e.before)))throw Error('Нарушена история дозировки');
+      lastDose=e.after;
+    }else if(e.action==='archived'||e.action==='restored'){
+      if(Object.keys(e).sort().join(',')!=='action,at')throw Error('Некорректное событие архива');
+      if(e.action==='archived'){if(archived!==null)throw Error('Повтор архивации');archived=e.at;}
+      else{if(archived===null)throw Error('Восстановление неархивной карточки');archived=null;}
+    }else throw Error('Неизвестное изменение карточки');
+  }
+  if(archived!==l.archivedAt||(lastDose!==null&&canonical(lastDose)!==canonical(doseSnapshot(m))))throw Error('Состояние карточки не соответствует истории');
+}
+function doseSnapshotLabel(d){
+  if(!d)return 'не зафиксирована';
+  const e=d.product,base=e&&e.strength!==null?`${e.strength} ${e.unit}`:d.dose||'не указана';
+  return base+(e?.form?' · '+e.form:'');
+}
+function intakeDoseLabel(i){return 'Дозировка карточки при записи: '+doseSnapshotLabel(i.medDoseAtMark);}
+function lifecycleNext(m,action,value,at){
+  validateMed(m);if(!validInstant(at))throw Error('Некорректное время изменения');
+  const next={...m},l=m.pae04Lifecycle||{archivedAt:null,events:[]};
+  const history={archivedAt:l.archivedAt,events:[...l.events]};let event={action,at};
+  if(action==='dose_changed'){
+    if(medArchived(m))throw Error('Сначала восстановите карточку из архива');
+    validateDoseSnapshot(value);next.dose=value.dose;
+    if(value.product===null)delete next.pae04v021;else next.pae04v021={...value.product};
+    event={action,at,before:doseSnapshot(m),after:doseSnapshot(next)};
+    if(canonical(event.before)===canonical(event.after))throw Error('Дозировка не изменилась');
+  }else if(action==='archived'){
+    if(medArchived(m))throw Error('Карточка уже в архиве');history.archivedAt=at;
+  }else if(action==='restored'){
+    if(!medArchived(m))throw Error('Карточка не в архиве');history.archivedAt=null;
+  }else throw Error('Недопустимое изменение карточки');
+  history.events.push(event);next.pae04Lifecycle=history;validateMed(next);return next;
+}
+
 function medDescription(m){
   const e=validatedMedExtension(m);
   const label=e?.strength!==null&&e!==null?`${e.strength} ${e.unit}`:(m.dose||'Дозировка не указана');
@@ -262,9 +315,14 @@ function openDB(){return new Promise((resolve,reject)=>{
       if(name==='intakeEvents')store.createIndex('byIntakeId','intakeId',{unique:false});
     }
   };
-  req.onsuccess=()=>resolve(req.result);
-  req.onerror=()=>reject(req.error||new Error('Ошибка IndexedDB'));
-  req.onblocked=()=>reject(new Error('База занята другой вкладкой'));
+  let failed=false;
+  req.onsuccess=()=>{
+    const connection=req.result;if(failed){connection.close();return;}
+    connection.onversionchange=()=>{connection.close();if(db===connection)db=null;connectStatus('error');showMessage('Версия базы изменилась. Закройте старые вкладки и откройте приложение заново.','error');};
+    resolve(connection);
+  };
+  req.onerror=()=>{failed=true;reject(req.error||new Error('Ошибка IndexedDB'));};
+  req.onblocked=()=>{failed=true;reject(new Error('Закройте другие вкладки приложения и откройте его заново. Обновление базы заблокировано.'));};
 });}
 
 // v05.5: do not report "saved" until IndexedDB transaction commits AND a fresh read confirms it.
@@ -301,7 +359,7 @@ function removeRecord(store,id){return new Promise((resolve,reject)=>{const tx=d
 function changeIntake(action,record,previous=null){return new Promise((resolve,reject)=>{
   if(!['marked','time_corrected','cancelled'].includes(action))return reject(new Error('Недопустимое действие'));
   try{validateIntake(record);}catch(e){reject(e);return;}
-  const tx=db.transaction(['intakes','intakeEvents'],'readwrite');
+  const tx=db.transaction(['medications','intakes','intakeEvents'],'readwrite');
   const store=tx.objectStore('intakes'),history=tx.objectStore('intakeEvents');
   let message='Транзакция приёма прервана';
   const abort=reason=>{message=reason;try{tx.abort();}catch{}};
@@ -310,7 +368,21 @@ function changeIntake(action,record,previous=null){return new Promise((resolve,r
   tx.onabort=()=>reject(new Error(message));
   const query=store.getAll();
   query.onsuccess=()=>{
-    const rows=query.result,match=rows.find(i=>i.id===record.id);
+    const rows=query.result;
+    if(action==='marked'){
+      const medRequest=tx.objectStore('medications').get(record.medId);
+      medRequest.onsuccess=()=>{
+        try{
+          const actual=medRequest.result,shown=snapshot.medications.find(m=>m.id===record.medId);
+          if(!actual||!shown||medArchived(actual)||canonical(actual)!==canonical(shown))throw Error('Карточка недоступна или изменилась. Обновите список.');
+          record={...record,medDoseAtMark:doseSnapshot(actual)};validateIntake(record);writeChecked(rows);
+        }catch(e){abort(toError(e));}
+      };
+      medRequest.onerror=()=>abort('Не удалось проверить актуальную карточку');
+    }else{try{writeChecked(rows);}catch(e){abort(toError(e));}}
+  };
+  function writeChecked(rows){
+    const match=rows.find(i=>i.id===record.id);
     if(action==='marked'){
       if(match||previous||intakeStatus(record)!=='active'||!record.takenAtLocal){abort('Некорректная новая отметка');return;}
     }else{
@@ -323,7 +395,7 @@ function changeIntake(action,record,previous=null){return new Promise((resolve,r
       if(action==='cancelled'&&(intakeStatus(record)!=='cancelled'||!record.cancelledAt)){
         abort('Некорректная отмена');return;
       }
-      if(record.id!==previous.id||record.medId!==previous.medId||record.date!==previous.date||record.markedAt!==previous.markedAt){
+      if(record.id!==previous.id||record.medId!==previous.medId||record.date!==previous.date||record.markedAt!==previous.markedAt||canonical(record.medDoseAtMark)!==canonical(previous.medDoseAtMark)){
         abort('Запрещено менять идентификатор или дату отметки');return;
       }
     }
@@ -347,12 +419,13 @@ function changeIntake(action,record,previous=null){return new Promise((resolve,r
     auditEvent=event;
     if(action==='marked')store.add(record);else store.put(record);
     history.add(event);
-  };
+  }
   query.onerror=()=>abort('Не удалось проверить отметки');
 });}
 
 // Update only the journal frequency. Preserve ID, dosage and intake history.
 function changeMedDailyTarget(previous,goal){
+  if(medArchived(previous))throw Error('Карточка в архиве');
   const next={...previous};
   if(goal===null)delete next.dailyIntakes;else next.dailyIntakes=goal;
   validateMed(next);
@@ -371,6 +444,49 @@ function changeMedDailyTarget(previous,goal){
     req.onerror=()=>{error='Не удалось проверить карточку';try{tx.abort()}catch{}};
   });
 }
+
+// Same-name uncertainty is rejected rather than silently merging cards.
+function lifecycleDuplicate(next,all){
+  const name=s=>String(s??'').normalize('NFKC').toLocaleLowerCase('ru-RU').replace(/ё/g,'е').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+  const a=validatedMedExtension(next),complete=e=>e&&e.strength!==null&&e.unit&&e.form;
+  return all.some(m=>{
+    if(m.id===next.id||medArchived(m)||name(m.name)!==name(next.name))return false;
+    const b=validatedMedExtension(m);if(!complete(a)||!complete(b))return true;
+    return m.kind===next.kind&&a.strength===b.strength&&a.unit===b.unit&&a.form===b.form;
+  });
+}
+// Check the card and all references atomically, then independently read back.
+function changeMedicationLifecycle(previous,action,value=null){return new Promise((resolve,reject)=>{
+  if(!previous||!validId(previous.id))return reject(Error('Карточка не выбрана'));
+  if(!['dose_changed','archived','restored','deleted'].includes(action))return reject(Error('Недопустимое действие'));
+  let tx;try{tx=db.transaction(['medications','intakes','intakeEvents'],'readwrite');}catch(e){reject(e);return;}
+  const store=tx.objectStore('medications');let message='Изменение карточки отменено',next=null,stopped=false,remaining=3;const current={};
+  const abort=reason=>{if(stopped)return;stopped=true;message=reason;try{tx.abort();}catch{};};
+  tx.onabort=()=>reject(Error(message));
+  tx.oncomplete=()=>{
+    safetyNeedsNewCheck();
+    Promise.resolve().then(async()=>{
+      const fresh=await getRecordById('medications',previous.id);
+      if(action==='deleted'?fresh!==undefined:(!fresh||canonical(fresh)!==canonical(next)))throw Error('readback mismatch');return next;
+    }).then(resolve,()=>reject(Error('Транзакция карточки завершена, но итоговая проверка не подтверждена. Не повторяйте действие до проверки списка.')));
+  };
+  const completeRead=()=>{
+    if(stopped||--remaining!==0)return;
+    try{
+      const actual=current.medications.find(x=>x.id===previous.id);
+      if(!actual||canonical(actual)!==canonical(previous))throw Error('Карточка изменилась в другой вкладке');validateMed(actual);
+      if(action==='deleted'){
+        if(actual.pae04Lifecycle?.events.length||current.intakes.some(i=>i.medId===actual.id)||current.intakeEvents.some(e=>e.medId===actual.id))throw Error('Есть история: удаление запрещено, используйте архив');
+        store.delete(actual.id);
+      }else{
+        next=lifecycleNext(actual,action,value,new Date().toISOString());
+        if((action==='restored'||action==='dose_changed')&&lifecycleDuplicate(next,current.medications))throw Error('Проверьте похожую активную карточку: изменение заблокировано');
+        store.put(next);
+      }
+    }catch(e){abort(toError(e));}
+  };
+  for(const name of ['medications','intakes','intakeEvents']){const r=tx.objectStore(name).getAll();r.onsuccess=()=>{current[name]=r.result;completeRead();};r.onerror=()=>abort('Не удалось прочитать историю');}
+});}
 
 async function reload(){const [pressures,medications,intakes,intakeEvents]=await Promise.all(STORE_NAMES.map(getAll));snapshot={pressures,medications,intakes,intakeEvents};render();}
 function navigate(page){dismissMobileKeyboard();for(const el of document.querySelectorAll('.page'))el.classList.toggle('active',el.id===`page-${page}`);for(const b of document.querySelectorAll('[data-page]')){const active=b.dataset.page===page;b.classList.toggle('active',active);b.setAttribute('aria-current',active?'page':'false')}window.scrollTo({top:0,behavior:'instant'});}
@@ -495,9 +611,42 @@ function eventLabel(e){
   return 'Событие';
 }
 function isFutureIntake(t){return new Date(t).getTime()>Date.now()+60000;}
+function renderLifecycleControls(med,archived=false){
+  const group=node('details','up01-med-actions');group.append(node('summary','up01-med-action-summary',archived?'Управление архивной карточкой':'Управление препаратом'));
+  const body=node('div','up01-med-action-body');group.append(body);
+  const actionButton=(label,action,value=()=>null,confirmation=null)=>{
+    const btn=node('button','tiny-button',label);btn.type='button';body.append(btn);
+    btn.addEventListener('click',async()=>{
+      if(btn.disabled)return;
+      let committed=false;
+      try{
+        const draft=value();if(confirmation&&!confirm(confirmation))return;
+        for(const x of group.querySelectorAll('button'))x.disabled=true;
+        await changeMedicationLifecycle(med,action,draft);committed=true;await reload();
+        showMessage(action==='deleted'?'Карточка без истории удалена.':action==='archived'?'Карточка в архиве. История сохранена.':action==='restored'?'Карточка восстановлена.':'Дозировка изменена. История сохранена.');
+      }catch(e){showMessage(committed?'Изменение сохранено, но список не обновился. Откройте приложение заново.':toError(e),'error');}
+      finally{for(const x of group.querySelectorAll('button'))x.disabled=false;}
+    });return btn;
+  };
+  if(!archived){
+    const e=validatedMedExtension(med);
+    const field=(title,type,value)=>{const label=node('label','up01-med-edit-field',title),input=node('input');input.type=type;input.value=value;label.append(input);body.append(label);return input;};
+    const optionField=(title,choices,value)=>{const label=node('label','up01-med-edit-field',title),select=node('select');for(const opt of ['',...choices]){const o=node('option',null,opt||'Не указано');o.value=opt;select.append(o);}select.value=value;label.append(select);body.append(label);return select;};
+    const dose=field('Текст дозировки','text',med.dose);dose.maxLength=60;
+    const strength=field('Дозировка / концентрация','number',e?.strength??'');strength.min='0.001';strength.max='100000';strength.step='any';strength.inputMode='decimal';
+    const unit=optionField('Единица',MED_UNITS,e?.unit??''),form=optionField('Форма выпуска',MED_FORMS,e?.form??'');
+    actionButton('Сохранить дозировку','dose_changed',()=>{if(!strength.validity.valid)throw Error('Проверьте дозировку');const amount=strength.value.trim(),p={strength:amount===''?null:Number(amount),unit:unit.value,form:form.value};const value={dose:dose.value.trim(),product:amount===''&&!p.unit&&!p.form?null:p};validateDoseSnapshot(value);return value;},'Сохранить новую дозировку карточки? Прошлые отметки не меняются.');
+    actionButton('В архив','archived',()=>null,'Убрать препарат из активного списка? История приёмов останется.');
+  }else actionButton('Восстановить из архива','restored',()=>null,'Вернуть препарат в активный список?');
+  const used=!!med.pae04Lifecycle?.events.length||snapshot.intakes.some(i=>i.medId===med.id)||snapshot.intakeEvents.some(e=>e.medId===med.id);
+  if(!used){const b=actionButton('Удалить карточку','deleted',()=>null,'Удалить карточку без истории? Действие необратимо.');b.classList.add('danger');}
+  if(med.pae04Lifecycle?.events.length){const history=node('div','up01-med-lifecycle-history');history.append(node('strong',null,'История карточки'));for(const ev of [...med.pae04Lifecycle.events].reverse())history.append(node('p','row-subtitle',new Date(ev.at).toLocaleString('ru-RU')+' · '+(ev.action==='dose_changed'?doseSnapshotLabel(ev.before)+' → '+doseSnapshotLabel(ev.after):ev.action==='archived'?'В архиве':'Восстановлено')));body.append(history);}
+  return group;
+}
+
 function renderMedications(){
   const list=$('med-list'),day=$('intake-date').value||today();list.replaceChildren();
-  const medQuery=($('med-search')?.value||'').trim().toLocaleLowerCase('ru');const meds=[...snapshot.medications].sort((a,b)=>a.name.localeCompare(b.name,'ru')).filter(m=>m.name.toLocaleLowerCase('ru').includes(medQuery));
+  const medQuery=($('med-search')?.value||'').trim().toLocaleLowerCase('ru');const matches=[...snapshot.medications].sort((a,b)=>a.name.localeCompare(b.name,'ru')).filter(m=>m.name.toLocaleLowerCase('ru').includes(medQuery));const meds=matches.filter(m=>!medArchived(m));
   if(!meds.length)list.append(node('p','empty',snapshot.medications.length?'По запросу препараты не найдены.':'Препараты ещё не добавлены.'));
   for(const med of meds){
     const wrap=node('article','med-block'),row=node('div','med-row'),desc=node('div','med-details');
@@ -645,15 +794,17 @@ function renderMedications(){
         });
         actions.append(corrected,update,cancel);header.append(actions);
       }
-      item.append(header);
+      item.append(header,node('p','row-subtitle',intakeDoseLabel(i)));
       const audit=eventsForIntake(i);
       if(intakeAuditNeedsReview(audit))item.append(node('div','audit-event','Проверка истории: события имеют одинаковое или некорректное время. Порядок не подтверждён.'));
       if(!audit.length)item.append(node('div','row-subtitle','Исходная история изменений недоступна (старый формат).'));
       for(const event of audit)item.append(node('div','audit-event',eventLabel(event)));
       recList.append(item);
     }
-    wrap.append(recList);list.append(wrap);
+    wrap.append(recList,renderLifecycleControls(med));list.append(wrap);
   }
+  const archived=matches.filter(m=>medArchived(m));
+  if(archived.length){const group=node('details','up01-med-archive');group.append(node('summary',null,`Архив лекарств · ${archived.length}`));for(const med of archived){const card=node('article','med-block');card.append(node('strong',null,med.name),node('p','row-subtitle',medDescription(med)),renderLifecycleControls(med,true));group.append(card);}list.append(group);}
   const history=$('intake-list');history.replaceChildren();
   const ordered=[...snapshot.intakes].sort((a,b)=>b.date.localeCompare(a.date)||
     (b.takenAtLocal||'').localeCompare(a.takenAtLocal||'')||b.markedAt.localeCompare(a.markedAt)).filter(i=>{const selected=$('intake-filter')?.value||'all';return selected==='all'||intakeStatus(i)===selected;}).slice(0,18);
@@ -740,7 +891,7 @@ function renderMedicationHistory(){
           const entry=node('div','course-history-entry');
           entry.append(node('strong','',`${formatDay(i.date)} · ${intakeStatus(i)==='active'?'Приём подтверждён':'Отметка отменена'}`));
           if(i.takenAtLocal)entry.append(node('div','row-subtitle',`Фактическое время: ${i.takenAtLocal.slice(11)}`));
-          addEventAudit(entry,i);details.append(entry);
+          entry.append(node('p','row-subtitle',intakeDoseLabel(i)));addEventAudit(entry,i);details.append(entry);
         }
         host.append(details);
       }
@@ -771,7 +922,7 @@ function renderMedicationHistory(){
     main.append(node('div','row-subtitle',`${stamp} · ${KINDS[med.kind]}`));
     if(Number.isInteger(i.dailySlot))main.append(node('div','row-subtitle',`Слот: ${medSlotLabel(medDailyTarget(med)||i.dailySlot,i.dailySlot)}`));
     if(med.kind==='asNeeded'&&typeof i.reason==='string'&&i.reason.trim())main.append(node('div','row-subtitle',`Причина: ${i.reason.trim()}`));
-    header.append(main);item.append(header);addEventAudit(item,i);host.append(item);
+    header.append(main);item.append(header,node('p','row-subtitle',intakeDoseLabel(i)));addEventAudit(item,i);host.append(item);
   }
 }
 
@@ -796,7 +947,7 @@ function renderOverview(){
 function validDate(s){return typeof s==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(s)&&Number.isFinite(new Date(s+'T12:00:00').getTime())&&dateLocal(new Date(s+'T12:00:00'))===s}
 function validDateTime(s){return typeof s==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s)&&Number.isFinite(new Date(s).getTime())&&dateTimeLocal(new Date(s))===s}
 function validClock(s){return typeof s==='string'&&/^([01]\d|2[0-3]):[0-5]\d$/.test(s)}
-function validBackupVersion(v){return Number.isInteger(v)&&[1,2,3].includes(v)}
+function validBackupVersion(v){return Number.isInteger(v)&&[1,2,3,4].includes(v)}
 function validInstant(s){return typeof s==='string'&&/^\d{4}-\d{2}-\d{2}T/.test(s)&&Number.isFinite(Date.parse(s))}
 function validId(s){return typeof s==='string'&&/^[A-Za-z0-9_-]{8,100}$/.test(s)}
 function validatePressure(p){if(!p||typeof p!=='object'||!validId(p.id)||p.arm!=='right'||!validDateTime(p.dateTime)||!validInstant(p.createdAt)||!Number.isInteger(p.systolic)||p.systolic<50||p.systolic>300||!Number.isInteger(p.diastolic)||p.diastolic<30||p.diastolic>200||p.systolic<=p.diastolic||!(p.pulse===null||(Number.isInteger(p.pulse)&&p.pulse>=25&&p.pulse<=250))||typeof p.note!=='string'||p.note.length>250)throw Error('Некорректная запись давления');}
@@ -804,6 +955,7 @@ function validateMed(m){
   if(!m||typeof m!=='object'||!validId(m.id)||typeof m.name!=='string'||(m.name.trim().length<2 || /[<>\u0000-\u001f]/.test(m.name))||m.name.length>100||typeof m.dose!=='string'||m.dose.length>60||!Object.hasOwn(KINDS,m.kind)||!validInstant(m.createdAt)||!(m.from===null||validDate(m.from))||!(m.to===null||validDate(m.to))||(m.from&&m.to&&m.from>m.to))throw Error('Некорректная запись препарата');
   validatedMedExtension(m);
   medDailyTarget(m);
+  validateMedLifecycle(m);
 }
 function validateIntake(i){
   if(!i||typeof i!=='object'||!validId(i.id)||!validId(i.medId)||!validDate(i.date)||!validInstant(i.markedAt)||
@@ -814,6 +966,7 @@ function validateIntake(i){
     (i.cancelledAt!==undefined&&!validInstant(i.cancelledAt))||
     (intakeStatus(i)==='cancelled'&&!i.cancelledAt)||
     (intakeStatus(i)==='active'&&i.cancelledAt))throw Error('Некорректная отметка приёма');
+  if(i.medDoseAtMark!==undefined)validateDoseSnapshot(i.medDoseAtMark);
 }
 function validateIntakeEvent(e){
   if(!e||typeof e!=='object'||!validId(e.id)||!validId(e.intakeId)||!validId(e.medId)||
@@ -832,7 +985,7 @@ function assertKnownBackupFields(envelope){
   const allowedEnvelope=['format','version','exportedAt','data','sha256'];
   const allowedRecords={
     pressures:['id','systolic','diastolic','pulse','dateTime','note','arm','createdAt'],
-    intakes:['id','medId','date','markedAt','takenAtLocal','dailySlot','updatedAt','status','cancelledAt','reason'],
+    intakes:['id','medId','date','markedAt','takenAtLocal','dailySlot','updatedAt','status','cancelledAt','reason',...(envelope.version===4?['medDoseAtMark']:[])],
     intakeEvents:['id','intakeId','medId','action','at','oldTakenAtLocal','newTakenAtLocal']
   };
   const assertFields=(record,allowed,label)=>{
@@ -843,6 +996,11 @@ function assertKnownBackupFields(envelope){
   assertFields(envelope,allowedEnvelope,'envelope');
   if(!envelope.data||typeof envelope.data!=='object'||Array.isArray(envelope.data))
     throw Error('Некорректные данные резервной копии');
+  if(!Array.isArray(envelope.data.medications))throw Error('Отсутствует таблица резервной копии: medications');
+  for(const med of envelope.data.medications){
+    if(!med||typeof med!=='object'||Array.isArray(med))throw Error('Некорректная карточка в копии');
+    if(envelope.version<4&&med.pae04Lifecycle!==undefined)throw Error('Для истории карточки требуется Backup v4');
+  }
   for(const [section,allowed] of Object.entries(allowedRecords)){
     const rows=envelope.data[section];
     if(section==='intakeEvents'&&(envelope.version===1||envelope.version===2)&&rows===undefined)continue;
